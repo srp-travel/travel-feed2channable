@@ -1,5 +1,5 @@
-import os, re, json, tempfile, httpx
-from datetime import datetime
+import os, re, json, tempfile, time, httpx
+from datetime import datetime, timezone
 from xml.etree import ElementTree as ET
 
 XML_URL       = os.environ.get("XML_URL", "https://voyage.showroomprive.com/export/sales_extended.xml")
@@ -18,18 +18,53 @@ def parse_date(s):
     return None
 
 
+MIN_XML_BYTES = 1024
+MAX_ATTEMPTS  = 4
+RETRY_DELAY   = 30  # secondes, multiplié à chaque tentative
+
+
+def _download_once(auth):
+    tmp = tempfile.NamedTemporaryFile(suffix=".xml", delete=False)
+    try:
+        with httpx.Client(timeout=180, follow_redirects=True) as client:
+            with client.stream("GET", XML_URL, auth=auth) as resp:
+                resp.raise_for_status()
+                content_type = resp.headers.get("content-type", "")
+                for chunk in resp.iter_bytes(chunk_size=1024 * 512):
+                    tmp.write(chunk)
+        tmp.close()
+
+        size = os.path.getsize(tmp.name)
+        with open(tmp.name, "rb") as f:
+            head = f.read(512)
+        stripped = head.lstrip(b"\xef\xbb\xbf \t\r\n")
+        if size < MIN_XML_BYTES or not stripped.startswith(b"<") or stripped[:15].lower().startswith((b"<!doctype html", b"<html")):
+            preview = head[:200].decode("utf-8", errors="replace")
+            raise ValueError(
+                f"Réponse invalide ({size} octets, content-type={content_type!r}) : {preview!r}"
+            )
+        return tmp.name
+    except Exception:
+        tmp.close()
+        os.unlink(tmp.name)
+        raise
+
+
 def download_to_tempfile():
     auth = (XML_AUTH_USER, XML_AUTH_PASS) if XML_AUTH_USER and XML_AUTH_PASS else None
-    print(f"Téléchargement XML...")
-    tmp = tempfile.NamedTemporaryFile(suffix=".xml", delete=False)
-    with httpx.Client(timeout=180) as client:
-        with client.stream("GET", XML_URL, auth=auth) as resp:
-            resp.raise_for_status()
-            for chunk in resp.iter_bytes(chunk_size=1024 * 512):
-                tmp.write(chunk)
-    tmp.close()
-    print(f"✅ Téléchargé : {os.path.getsize(tmp.name) / 1024 / 1024:.1f} Mo")
-    return tmp.name
+    if auth is None:
+        print("⚠️  XML_AUTH_USER / XML_AUTH_PASS non définis")
+    for attempt in range(1, MAX_ATTEMPTS + 1):
+        print(f"Téléchargement XML (tentative {attempt}/{MAX_ATTEMPTS})...")
+        try:
+            path = _download_once(auth)
+            print(f"✅ Téléchargé : {os.path.getsize(path) / 1024 / 1024:.1f} Mo")
+            return path
+        except (httpx.HTTPError, ValueError) as e:
+            print(f"❌ {e}")
+            if attempt == MAX_ATTEMPTS:
+                raise SystemExit("Échec du téléchargement du XML : feed.json non modifié.")
+            time.sleep(RETRY_DELAY * attempt)
 
 
 def extract_sale_offers(sale):
@@ -112,7 +147,7 @@ def main():
     tmp_path = None
     try:
         tmp_path   = download_to_tempfile()
-        now        = datetime.utcnow()
+        now        = datetime.now(timezone.utc).replace(tzinfo=None)  # naïf UTC, comme parse_date
         all_offers = []
         in_site    = False
 
